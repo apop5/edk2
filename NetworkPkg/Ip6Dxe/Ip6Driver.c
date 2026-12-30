@@ -784,8 +784,10 @@ Ip6DriverBindingStop (
 
   if (IsDhcp6) {
     Status = Ip6ConfigDestroyDhcp6 (&IpSb->Ip6ConfigInstance);
-    gBS->CloseEvent (IpSb->Ip6ConfigInstance.Dhcp6Event);
-    IpSb->Ip6ConfigInstance.Dhcp6Event = NULL;
+    if (!EFI_ERROR (Status)) {
+      gBS->CloseEvent (IpSb->Ip6ConfigInstance.Dhcp6Event);
+      IpSb->Ip6ConfigInstance.Dhcp6Event = NULL;
+    }
   } else if (NumberOfChildren != 0) {
     //
     // NumberOfChildren is not zero, destroy the IP6 children instances in ChildHandleBuffer.

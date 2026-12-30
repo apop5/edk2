@@ -96,6 +96,15 @@ EfiDhcp6Start (
   }
 
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ALREADY_STARTED;
+  }
+
+  if (Instance->Config->IaInfoEvent == NULL) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
 
   //
   // Check Media Status.
@@ -138,16 +147,32 @@ EfiDhcp6Start (
   // Poll udp out of the net tpl if synchronous call.
   //
   if (Instance->Config->IaInfoEvent == NULL) {
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Service->UdpIo->Protocol.Udp6->Poll (Service->UdpIo->Protocol.Udp6);
     }
 
-    return Instance->UdpSts;
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Status = EFI_ABORTED;
+      Dhcp6CleanupSession (Instance, Status);
+    } else {
+      Status = Instance->UdpSts;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+    return Status;
   }
 
   return EFI_SUCCESS;
 
 ON_ERROR:
+
+  if (Instance->SyncOperationInProgress) {
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
 
   gBS->RestoreTPL (OldTpl);
   return Status;
@@ -191,13 +216,6 @@ EfiDhcp6Stop (
   Instance = DHCP6_INSTANCE_FROM_THIS (This);
   Status   = EFI_SUCCESS;
 
-  //
-  // The instance hasn't been configured.
-  //
-  if (Instance->Config == NULL) {
-    return Status;
-  }
-
   CurrentTpl = EfiGetCurrentTpl ();
   ASSERT (CurrentTpl <= TPL_CALLBACK);
   if (CurrentTpl > TPL_CALLBACK) {
@@ -205,7 +223,24 @@ EfiDhcp6Stop (
     return EFI_UNSUPPORTED;
   }
 
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    Instance->SyncOperationAbortRequested = TRUE;
+    gBS->RestoreTPL (OldTpl);
+    return EFI_NOT_READY;
+  }
+
+  //
+  // The instance hasn't been configured.
+  //
+  if (Instance->Config == NULL) {
+    gBS->RestoreTPL (OldTpl);
+    return Status;
+  }
+
   ASSERT (Instance->IaCb.Ia != NULL);
+
+  WaitForReply = FALSE;
 
   //
   // No valid REPLY message received yet, cleanup this instance directly.
@@ -218,13 +253,13 @@ EfiDhcp6Stop (
     goto ON_EXIT;
   }
 
-  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
-
   //
   // The retransmission timer cannot run if teardown entered at TPL_CALLBACK.
   //
   WaitForReply = (Instance->Config->IaInfoEvent == NULL) && (OldTpl < TPL_CALLBACK);
   if (WaitForReply) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
     Instance->UdpSts = EFI_ALREADY_STARTED;
   }
 
@@ -238,11 +273,11 @@ EfiDhcp6Stop (
   if (WaitForReply) {
     Udp6 = Instance->Service->UdpIo->Protocol.Udp6;
     ASSERT (Udp6 != NULL);
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Udp6->Poll (Udp6);
     }
 
-    Status = Instance->UdpSts;
+    Status = Instance->SyncOperationAbortRequested ? EFI_ABORTED : Instance->UdpSts;
   }
 
 ON_EXIT:
@@ -251,6 +286,11 @@ ON_EXIT:
   //
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
   Dhcp6CleanupSession (Instance, EFI_SUCCESS);
+  if (WaitForReply) {
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
+
   gBS->RestoreTPL (OldTpl);
 
   return Status;
@@ -498,6 +538,15 @@ EfiDhcp6Configure (
 
   OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
 
+  if (Instance->SyncOperationInProgress) {
+    if (Dhcp6CfgData == NULL) {
+      Instance->SyncOperationAbortRequested = TRUE;
+    }
+
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ACCESS_DENIED;
+  }
+
   if (Dhcp6CfgData != NULL) {
     //
     // It's not allowed to configure one instance twice without configure null.
@@ -630,6 +679,8 @@ EfiDhcp6InfoRequest (
   EFI_EVENT       Timer;
   EFI_STATUS      TimerStatus;
   UINTN           GetMappingTimeOut;
+  BOOLEAN         SyncOperation;
+  EFI_TPL         OldTpl;
 
   if ((This == NULL) || (OptionRequest == NULL) || (Retransmission == NULL) || (ReplyCallback == NULL)) {
     return EFI_INVALID_PARAMETER;
@@ -654,6 +705,20 @@ EfiDhcp6InfoRequest (
   Instance = DHCP6_INSTANCE_FROM_THIS (This);
   Service  = Instance->Service;
 
+  SyncOperation = (TimeoutEvent == NULL);
+  OldTpl         = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ALREADY_STARTED;
+  }
+
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
+
+  gBS->RestoreTPL (OldTpl);
+
   Status = Dhcp6StartInfoRequest (
              Instance,
              SendClientId,
@@ -672,12 +737,12 @@ EfiDhcp6InfoRequest (
     //
     Status = Dhcp6GetMappingTimeOut (Service->Ip6Cfg, &GetMappingTimeOut);
     if (EFI_ERROR (Status)) {
-      return Status;
+      goto ON_ERROR;
     }
 
     Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
     if (EFI_ERROR (Status)) {
-      return Status;
+      goto ON_ERROR;
     }
 
     //
@@ -686,10 +751,15 @@ EfiDhcp6InfoRequest (
     Status = gBS->SetTimer (Timer, TimerRelative, GetMappingTimeOut);
     if (EFI_ERROR (Status)) {
       gBS->CloseEvent (Timer);
-      return Status;
+      goto ON_ERROR;
     }
 
     do {
+      if (SyncOperation && Instance->SyncOperationAbortRequested) {
+        Status = EFI_ABORTED;
+        break;
+      }
+
       TimerStatus = gBS->CheckEvent (Timer);
       if (!EFI_ERROR (TimerStatus)) {
         Status = Dhcp6StartInfoRequest (
@@ -704,27 +774,54 @@ EfiDhcp6InfoRequest (
                    CallbackContext
                    );
       }
-    } while (TimerStatus == EFI_NOT_READY);
+    } while ((TimerStatus == EFI_NOT_READY) &&
+             !(SyncOperation && Instance->SyncOperationAbortRequested));
 
     gBS->CloseEvent (Timer);
   }
 
   if (EFI_ERROR (Status)) {
-    return Status;
+    goto ON_ERROR;
   }
 
   //
   // Poll udp out of the net tpl if synchronous call.
   //
   if (TimeoutEvent == NULL) {
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Service->UdpIo->Protocol.Udp6->Poll (Service->UdpIo->Protocol.Udp6);
     }
 
-    return Instance->UdpSts;
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Status = EFI_ABORTED;
+      Dhcp6CleanupRetry (Instance, DHCP6_PACKET_STATELESS);
+    } else {
+      Status = Instance->UdpSts;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+    return Status;
   }
 
   return EFI_SUCCESS;
+
+ON_ERROR:
+  if (SyncOperation) {
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Dhcp6CleanupRetry (Instance, DHCP6_PACKET_STATELESS);
+      Status = EFI_ABORTED;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+  }
+
+  return Status;
 }
 
 /**
@@ -783,6 +880,7 @@ EfiDhcp6RenewRebind (
   EFI_TPL         OldTpl;
   DHCP6_INSTANCE  *Instance;
   DHCP6_SERVICE   *Service;
+  BOOLEAN         SyncOperation;
 
   if (This == NULL) {
     return EFI_INVALID_PARAMETER;
@@ -814,7 +912,18 @@ EfiDhcp6RenewRebind (
     return EFI_ACCESS_DENIED;
   }
 
-  OldTpl           = gBS->RaiseTPL (TPL_CALLBACK);
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ALREADY_STARTED;
+  }
+
+  SyncOperation = (Instance->Config->IaInfoEvent == NULL);
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
+
   Instance->UdpSts = EFI_ALREADY_STARTED;
 
   //
@@ -845,17 +954,33 @@ EfiDhcp6RenewRebind (
   //
   // Poll udp out of the net tpl if synchronous call.
   //
-  if (Instance->Config->IaInfoEvent == NULL) {
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+  if (SyncOperation) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Service->UdpIo->Protocol.Udp6->Poll (Service->UdpIo->Protocol.Udp6);
     }
 
-    return Instance->UdpSts;
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Status = EFI_ABORTED;
+      Dhcp6CleanupSession (Instance, Status);
+    } else {
+      Status = Instance->UdpSts;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+    return Status;
   }
 
   return EFI_SUCCESS;
 
 ON_ERROR:
+
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
 
   gBS->RestoreTPL (OldTpl);
   return Status;
@@ -906,6 +1031,7 @@ EfiDhcp6Decline (
   EFI_DHCP6_IA    *DecIa;
   DHCP6_INSTANCE  *Instance;
   DHCP6_SERVICE   *Service;
+  BOOLEAN         SyncOperation;
 
   if ((This == NULL) || (AddressCount == 0) || (Addresses == NULL)) {
     return EFI_INVALID_PARAMETER;
@@ -936,7 +1062,18 @@ EfiDhcp6Decline (
     return Status;
   }
 
-  OldTpl           = gBS->RaiseTPL (TPL_CALLBACK);
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ALREADY_STARTED;
+  }
+
+  SyncOperation = (Instance->Config->IaInfoEvent == NULL);
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
+
   Instance->UdpSts = EFI_ALREADY_STARTED;
 
   //
@@ -979,12 +1116,23 @@ EfiDhcp6Decline (
   //
   // Poll udp out of the net tpl if synchronous call.
   //
-  if (Instance->Config->IaInfoEvent == NULL) {
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+  if (SyncOperation) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Service->UdpIo->Protocol.Udp6->Poll (Service->UdpIo->Protocol.Udp6);
     }
 
-    return Instance->UdpSts;
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Status = EFI_ABORTED;
+      Dhcp6CleanupSession (Instance, Status);
+    } else {
+      Status = Instance->UdpSts;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+    return Status;
   }
 
   return EFI_SUCCESS;
@@ -993,6 +1141,11 @@ ON_ERROR:
 
   if (DecIa != NULL) {
     FreePool (DecIa);
+  }
+
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
   }
 
   gBS->RestoreTPL (OldTpl);
@@ -1047,6 +1200,7 @@ EfiDhcp6Release (
   EFI_DHCP6_IA    *RelIa;
   DHCP6_INSTANCE  *Instance;
   DHCP6_SERVICE   *Service;
+  BOOLEAN         SyncOperation;
 
   if ((This == NULL) || ((AddressCount != 0) && (Addresses == NULL))) {
     return EFI_INVALID_PARAMETER;
@@ -1077,7 +1231,18 @@ EfiDhcp6Release (
     return Status;
   }
 
-  OldTpl           = gBS->RaiseTPL (TPL_CALLBACK);
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  if (Instance->SyncOperationInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return EFI_ALREADY_STARTED;
+  }
+
+  SyncOperation = (Instance->Config->IaInfoEvent == NULL);
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = TRUE;
+    Instance->SyncOperationAbortRequested = FALSE;
+  }
+
   Instance->UdpSts = EFI_ALREADY_STARTED;
 
   //
@@ -1120,12 +1285,23 @@ EfiDhcp6Release (
   //
   // Poll udp out of the net tpl if synchronous call.
   //
-  if (Instance->Config->IaInfoEvent == NULL) {
-    while (Instance->UdpSts == EFI_ALREADY_STARTED) {
+  if (SyncOperation) {
+    while ((Instance->UdpSts == EFI_ALREADY_STARTED) && !Instance->SyncOperationAbortRequested) {
       Service->UdpIo->Protocol.Udp6->Poll (Service->UdpIo->Protocol.Udp6);
     }
 
-    return Instance->UdpSts;
+    OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+    if (Instance->SyncOperationAbortRequested) {
+      Status = EFI_ABORTED;
+      Dhcp6CleanupSession (Instance, Status);
+    } else {
+      Status = Instance->UdpSts;
+    }
+
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
+    gBS->RestoreTPL (OldTpl);
+    return Status;
   }
 
   return EFI_SUCCESS;
@@ -1134,6 +1310,11 @@ ON_ERROR:
 
   if (RelIa != NULL) {
     FreePool (RelIa);
+  }
+
+  if (SyncOperation) {
+    Instance->SyncOperationInProgress    = FALSE;
+    Instance->SyncOperationAbortRequested = FALSE;
   }
 
   gBS->RestoreTPL (OldTpl);

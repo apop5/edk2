@@ -2539,8 +2539,16 @@ Ip6ConfigDestroyDhcp6 (
   Dhcp6 = Instance->Dhcp6;
   ASSERT (Dhcp6 != NULL);
 
-  Dhcp6->Stop (Dhcp6);
-  Dhcp6->Configure (Dhcp6, NULL);
+  Status = Dhcp6->Stop (Dhcp6);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Status = Dhcp6->Configure (Dhcp6, NULL);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
   Instance->Dhcp6 = NULL;
 
   IpSb = IP6_SERVICE_FROM_IP6_CONFIG_INSTANCE (Instance);

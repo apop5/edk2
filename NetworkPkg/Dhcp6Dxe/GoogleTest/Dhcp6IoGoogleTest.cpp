@@ -212,12 +212,22 @@ TEST (Dhcp6StopTest, CallbackTplReleasesWithoutPollingOrRetrying) {
   mPendingTransmit = NULL;
   Ia.State         = Dhcp6Bound;
   ReleasePayload   = 0;
+  Instance.SyncOperationInProgress = TRUE;
 
   EFI_RAISE_TPL    SavedRaiseTpl   = gBS->RaiseTPL;
   EFI_RESTORE_TPL  SavedRestoreTpl = gBS->RestoreTPL;
 
   gBS->RaiseTPL   = RaiseTplFromCallback;
   gBS->RestoreTPL = RestoreCallbackTpl;
+  EXPECT_EQ (EfiDhcp6Stop (&Instance.Dhcp6), EFI_NOT_READY);
+  EXPECT_TRUE (Instance.SyncOperationAbortRequested);
+  EXPECT_TRUE (Instance.SyncOperationInProgress);
+  EXPECT_EQ (Ia.State, Dhcp6Bound);
+  EXPECT_EQ (EfiDhcp6Configure (&Instance.Dhcp6, NULL), EFI_ACCESS_DENIED);
+  EXPECT_NE (Instance.Config, NULL);
+  EXPECT_EQ (Instance.IaCb.Ia, &Ia);
+  Instance.SyncOperationInProgress    = FALSE;
+  Instance.SyncOperationAbortRequested = FALSE;
   EFI_STATUS  Status = EfiDhcp6Stop (&Instance.Dhcp6);
 
   gBS->RaiseTPL   = SavedRaiseTpl;

@@ -602,7 +602,8 @@ HttpBootStop (
   IN HTTP_BOOT_PRIVATE_DATA  *Private
   )
 {
-  UINTN  Index;
+  EFI_STATUS  Status;
+  UINTN       Index;
 
   if (Private == NULL) {
     return EFI_INVALID_PARAMETER;
@@ -610,6 +611,18 @@ HttpBootStop (
 
   if (!Private->Started) {
     return EFI_NOT_STARTED;
+  }
+
+  if (Private->UsingIpv6) {
+    Status = Private->Dhcp6->Stop (Private->Dhcp6);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    Status = Private->Dhcp6->Configure (Private->Dhcp6, NULL);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
   }
 
   if (Private->HttpCreated) {
@@ -645,9 +658,6 @@ HttpBootStop (
     //
     // Stop and release the DHCP6 child.
     //
-    Private->Dhcp6->Stop (Private->Dhcp6);
-    Private->Dhcp6->Configure (Private->Dhcp6, NULL);
-
     for (Index = 0; Index < HTTP_BOOT_OFFER_MAX_NUM; Index++) {
       if (Private->OfferBuffer[Index].Dhcp6.UriParser) {
         HttpUrlFreeParser (Private->OfferBuffer[Index].Dhcp6.UriParser);

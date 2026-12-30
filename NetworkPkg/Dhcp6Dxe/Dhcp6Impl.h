@@ -257,6 +257,12 @@ struct _DHCP6_INSTANCE {
   DHCP6_IA_CB              IaCb;
   LIST_ENTRY               TxList;
   LIST_ENTRY               InfList;
+  // TRUE while a synchronous protocol call is executing; teardown must not
+  // free the instance until the call has completed cleanup.
+  volatile BOOLEAN         SyncOperationInProgress;
+  // Set by teardown to ask the call to stop waiting and return; the call may
+  // still be using the instance until cleanup is complete.
+  volatile BOOLEAN         SyncOperationAbortRequested;
   EFI_DHCP6_PACKET         *AdSelect;
   UINT8                    AdPref;
   EFI_IPv6_ADDRESS         *Unicast;
